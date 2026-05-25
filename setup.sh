@@ -99,6 +99,6 @@ bold "Setup complete."
 echo
 echo "Next steps:"
 echo "  1. Activate the venv:    source .venv/bin/activate"
-echo "  2. Run a transcription:  python transcrever.py path/to/file.mp4"
-echo "  3. With a domain prompt: python transcrever.py file.mp4 --prompt \"Kubernetes, Terraform, AWS, gRPC\""
+echo "  2. Run a transcription:  python transcribe.py path/to/file.mp4"
+echo "  3. With a domain prompt: python transcribe.py file.mp4 --prompt \"Kubernetes, Terraform, AWS, gRPC\""
 echo

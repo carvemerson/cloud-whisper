@@ -11,7 +11,7 @@
 #
 # Exits non-zero on the first failure.
 
-set -uo pipefail
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -49,7 +49,9 @@ command -v say >/dev/null 2>&1 || fail "macOS 'say' command not found (this test
 generate_solo() {
   local voice="$1"; local text="$2"; local out="$3"
   if [[ -f "$out" ]]; then return 0; fi
-  local tmp; tmp="$(mktemp -t whisper-test).aiff"
+  # `mktemp -u` returns a unique unused path without creating the file, so we
+  # don't leak the placeholder when `say -o` writes to the `.aiff` sibling path.
+  local tmp; tmp="$(mktemp -u -t whisper-test).aiff"
   say -v "$voice" "$text" -o "$tmp"
   ffmpeg -y -loglevel error -i "$tmp" -ac 1 -ar 16000 -c:a aac -b:a 192k "$out"
   rm -f "$tmp"
@@ -64,7 +66,7 @@ generate_dialog() {
   local -a inputs=()
   while [[ $# -gt 1 ]]; do
     local v="$1"; local t="$2"; shift 2
-    local part; part="$(mktemp -t whisper-test).aiff"
+    local part; part="$(mktemp -u -t whisper-test).aiff"
     say -v "$v" "$t" -o "$part"
     parts+=("$part")
     inputs+=("-i" "$part")
@@ -101,8 +103,8 @@ assert_not_grep() {
 
 # run_script ARGS...   -- runs transcribe.py with --output tests/output, captures last exit
 run_script() {
-  "$PY" transcribe.py "$@" --output "$OUT" >/tmp/wt-stdout.log 2>/tmp/wt-stderr.log
-  local rc=$?
+  local rc=0
+  "$PY" transcribe.py "$@" --output "$OUT" >/tmp/wt-stdout.log 2>/tmp/wt-stderr.log || rc=$?
   if (( rc != 0 )); then
     echo "--- stdout ---"; cat /tmp/wt-stdout.log
     echo "--- stderr ---"; cat /tmp/wt-stderr.log
@@ -280,6 +282,134 @@ fi
 
 # Cleanup the staged copy so subsequent test runs don't accumulate
 rm -f "$TMP_STAGE"
+
+# ---------------------------------------------------------------------------
+# TEST 7 — Directory input is rejected with a clear diagnostic
+# ---------------------------------------------------------------------------
+bold "TEST 7: passing a directory as input is rejected"
+
+set +e
+"$PY" transcribe.py "$FIXTURES" --no-diarize --no-archive --output "$OUT" \
+  >/tmp/wt-dir.log 2>&1
+RC=$?
+set -e
+(( RC != 0 )) || fail "expected non-zero exit when input is a directory, got 0"
+grep -q "Not a regular file" /tmp/wt-dir.log \
+  || fail "missing 'Not a regular file' diagnostic, got:\n$(cat /tmp/wt-dir.log)"
+ok "rejected directory input with exit $RC and clear diagnostic"
+
+# Also verify a missing path is still reported as before
+set +e
+"$PY" transcribe.py "$FIXTURES/does-not-exist.mp4" --no-diarize --no-archive --output "$OUT" \
+  >/tmp/wt-missing.log 2>&1
+RC=$?
+set -e
+(( RC != 0 )) || fail "expected non-zero exit when input is missing, got 0"
+grep -q "File not found" /tmp/wt-missing.log \
+  || fail "missing 'File not found' diagnostic, got:\n$(cat /tmp/wt-missing.log)"
+ok "rejected missing input with exit $RC and clear diagnostic"
+
+# ---------------------------------------------------------------------------
+# TEST 8 — Skip path refreshes a missing sidecar so collision detection re-arms
+# ---------------------------------------------------------------------------
+bold "TEST 8: skip path writes the sidecar when it's missing (collision detection re-arms)"
+
+T8_STEM="pt-solo"
+T8_DIR="$OUT/$T8_STEM"
+# Make sure we have the txt-only outputs from TEST 1 still in place.
+assert_file "$T8_DIR/$T8_STEM.txt"
+assert_file "$T8_DIR/.source.json"
+
+# Simulate the "legacy" state: outputs exist but no sidecar (older run, manual copy, etc.)
+rm -f "$T8_DIR/.source.json"
+[[ ! -f "$T8_DIR/.source.json" ]] || fail "could not remove sidecar to simulate legacy state"
+
+# Re-run with the same content — must skip AND repopulate the sidecar.
+"$PY" transcribe.py "$T1_MP4" --language pt --no-diarize --no-archive --output "$OUT" \
+  >/tmp/wt-skip-refresh.log 2>&1
+grep -q "^\[skip\]" /tmp/wt-skip-refresh.log \
+  || { cat /tmp/wt-skip-refresh.log; fail "expected [skip] on rerun with same content"; }
+assert_file "$T8_DIR/.source.json"
+ok "skip path repopulated missing .source.json"
+
+# Now point a DIFFERENT file at the same stem and confirm conflict is detected.
+T8_ALT="$FIXTURES/$T8_STEM-different.mp4"
+generate_solo "$VOICE_B" \
+  "Esta é uma gravação completamente diferente, com outra voz e outro texto, para forçar a detecção de colisão." \
+  "$T8_ALT"
+# Stage it under the same stem in a scratch location to keep the fixture untouched
+SCRATCH_T8="$ROOT/inputs/pending/$T8_STEM.mp4"
+cp "$T8_ALT" "$SCRATCH_T8"
+"$PY" transcribe.py "$SCRATCH_T8" --language pt --no-diarize --no-archive --output "$OUT" \
+  >/tmp/wt-skip-conflict.log 2>&1 \
+  || { cat /tmp/wt-skip-conflict.log; fail "third run errored"; }
+grep -q "^\[conflict\]" /tmp/wt-skip-conflict.log \
+  || { cat /tmp/wt-skip-conflict.log; fail "expected [conflict] notice after sidecar refresh"; }
+ALT8_DIR=$(find "$OUT" -maxdepth 1 -type d -name "${T8_STEM}--*" | head -1)
+[[ -n "$ALT8_DIR" ]] || fail "no ${T8_STEM}--<sha8>/ directory was created"
+ok "conflict detected and alternate dir created: $(basename "$ALT8_DIR")"
+rm -f "$SCRATCH_T8"
+
+# ---------------------------------------------------------------------------
+# TEST 9 — Default archive flow moves inputs/pending/<file> into inputs/processed/
+# ---------------------------------------------------------------------------
+bold "TEST 9: default archive moves inputs/pending → inputs/processed with a timestamp prefix"
+
+T9_NAME="archive-smoke.mp4"
+T9_PENDING="$ROOT/inputs/pending/$T9_NAME"
+T9_STEM="archive-smoke"
+T9_DIR="$OUT/$T9_STEM"
+T9_FIXTURE="$FIXTURES/$T9_NAME"
+
+generate_solo "$VOICE_A" \
+  "Teste de arquivamento automático: este arquivo deve ser movido para a pasta processed após a transcrição." \
+  "$T9_FIXTURE"
+cp "$T9_FIXTURE" "$T9_PENDING"
+rm -rf "$T9_DIR"
+
+# Snapshot processed/ so we can identify the new archived file.
+mkdir -p "$ROOT/inputs/processed"
+BEFORE_LIST=$(mktemp -u -t wt-before).txt
+AFTER_LIST=$(mktemp -u -t wt-after).txt
+ls -1 "$ROOT/inputs/processed" > "$BEFORE_LIST" 2>/dev/null || true
+
+# Note: NO --no-archive this time. Default behavior should archive.
+run_script "$T9_PENDING" --language pt --no-diarize
+
+assert_file "$T9_DIR/$T9_STEM.txt"
+[[ ! -f "$T9_PENDING" ]] || fail "input still in inputs/pending/ after a default-archive run"
+
+ls -1 "$ROOT/inputs/processed" > "$AFTER_LIST"
+NEW_FILE=$(comm -13 <(sort "$BEFORE_LIST") <(sort "$AFTER_LIST") | grep -E "_${T9_NAME}$" | head -1)
+[[ -n "$NEW_FILE" ]] || fail "could not find archived file ending in _${T9_NAME} in inputs/processed/"
+# Filename must start with YYYYMMDD-HHMMSS_
+echo "$NEW_FILE" | grep -Eq "^[0-9]{8}-[0-9]{6}_${T9_NAME}$" \
+  || fail "archived filename '$NEW_FILE' is not in the YYYYMMDD-HHMMSS_<name>.mp4 format"
+ok "input archived as $NEW_FILE"
+
+# Cleanup so subsequent reruns don't accumulate archived copies
+rm -f "$ROOT/inputs/processed/$NEW_FILE" "$BEFORE_LIST" "$AFTER_LIST"
+
+# ---------------------------------------------------------------------------
+# TEST 10 — archive_input refuses files outside inputs/pending/
+# ---------------------------------------------------------------------------
+bold "TEST 10: input outside inputs/pending/ is NOT archived (even without --no-archive)"
+
+T10_STEM="archive-outside"
+T10_DIR="$OUT/$T10_STEM"
+T10_FIXTURE="$FIXTURES/$T10_STEM.mp4"
+rm -rf "$T10_DIR"
+
+generate_solo "$VOICE_B" \
+  "Este arquivo está fora da pasta pending, portanto não deve ser arquivado." \
+  "$T10_FIXTURE"
+
+run_script "$T10_FIXTURE" --language pt --no-diarize
+assert_file "$T10_DIR/$T10_STEM.txt"
+[[ -f "$T10_FIXTURE" ]] || fail "fixture outside inputs/pending/ was incorrectly moved"
+grep -q "not moved — file is outside inputs/pending/" /tmp/wt-stdout.log \
+  || fail "expected 'not moved' notice for input outside inputs/pending/"
+ok "fixture preserved in place and notice printed"
 
 # ---------------------------------------------------------------------------
 bold "All tests passed."

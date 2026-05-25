@@ -176,11 +176,14 @@ def speaker_label(speaker_id: int | None) -> str:
     return f"Speaker {speaker_id + 1}"
 
 
+_UNSET_SPEAKER = object()  # module sentinel; distinct from every int and from None
+
+
 def write_txt(path: Path, segments: list[dict], fallback_text: str) -> None:
     """Plain text. With diarization: one block per speaker turn. Without: a single block."""
     if any("speaker" in seg for seg in segments):
         lines: list[str] = []
-        current_speaker: int | None = object()  # sentinel that never equals any int
+        current_speaker: object = _UNSET_SPEAKER
         for seg in segments:
             spk = seg.get("speaker")
             text = seg["text"].strip()
@@ -432,11 +435,16 @@ def diarize(
 
 
 def extract_16k_mono_wav(src: Path, dst: Path) -> None:
-    """Use ffmpeg to extract a 16 kHz mono PCM16 WAV — the format both Whisper and sherpa-onnx like."""
+    """Use ffmpeg to extract a 16 kHz mono PCM16 WAV — the format both Whisper and sherpa-onnx like.
+
+    `-vn -map 0:a:0` pins us to the first audio stream so multi-track files
+    (Zoom mic+system, dual-lang film, etc.) don't get a non-deterministic pick.
+    """
     subprocess.run(
         [
             "ffmpeg", "-y", "-loglevel", "error",
             "-i", str(src),
+            "-vn", "-map", "0:a:0",
             "-ac", "1", "-ar", "16000",
             "-c:a", "pcm_s16le",
             str(dst),
@@ -464,8 +472,14 @@ def assign_speakers_to_segments(segments: list[dict], turns: list[dict]) -> None
         # Also tag every word if word_timestamps were captured.
         if "words" in seg and seg["words"]:
             for word in seg["words"]:
-                w_start = float(word.get("start", s_start))
-                w_end = float(word.get("end", s_end))
+                # Words without their own timing inherit the segment speaker directly —
+                # running an overlap calc against the whole segment window would just
+                # echo `best_speaker` and mask any mid-segment turn change for sibling words.
+                if "start" not in word or "end" not in word:
+                    word["speaker"] = best_speaker
+                    continue
+                w_start = float(word["start"])
+                w_end = float(word["end"])
                 w_best: int | None = None
                 w_best_overlap = 0.0
                 for turn in turns:
@@ -485,6 +499,13 @@ def main() -> int:
 
     if not args.file.exists():
         print(f"[error] File not found: {args.file}", file=sys.stderr)
+        return 2
+    if not args.file.is_file():
+        print(
+            f"[error] Not a regular file: {args.file} "
+            "(this tool transcribes individual audio/video files, not directories).",
+            file=sys.stderr,
+        )
         return 2
 
     ext = args.file.suffix.lower()
@@ -519,6 +540,18 @@ def main() -> int:
 
     existing = existing_outputs(output_dir, stem, formats)
     if len(existing) == len(formats) and not args.force:
+        # Refresh the sidecar so collision detection is armed even for output dirs
+        # produced before sidecars existed (or by interrupted/manual workflows).
+        if read_sidecar(output_dir) is None:
+            write_sidecar(
+                output_dir,
+                source=args.file,
+                sha256=source_sha256,
+                language=args.language,
+                formats=formats,
+                diarized=args.diarize,
+                num_speakers=args.num_speakers,
+            )
         print(f"[skip] All requested outputs already exist for '{stem}' in {output_dir}.")
         print("       Pass --force to reprocess. Existing files:")
         for p in existing:

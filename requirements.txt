@@ -1,0 +1,16 @@
+# Core ASR (Apple MLX)
+mlx-whisper==0.4.3
+mlx==0.31.2
+mlx-metal==0.31.2
+numpy==2.4.6
+scipy==1.17.1
+numba==0.65.1
+tiktoken==0.13.0
+huggingface_hub==1.16.1
+tqdm==4.67.3
+
+# Speaker diarization (opt-in via --diarize). 100% local, no HF account needed.
+sherpa-onnx==1.13.2
+soundfile==0.13.1
+librosa==0.11.0
+scikit-learn==1.8.0

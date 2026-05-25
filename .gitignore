@@ -1,0 +1,43 @@
+# Python ---------------------------------------------------------------------
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editor / OS ----------------------------------------------------------------
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# cloud-whisper specific -----------------------------------------------------
+# Downloaded diarization ONNX models — ~47 MB, fetched on first --diarize run.
+models/
+
+# User audio/video and per-file transcripts must never be committed.
+# Keep the directories themselves (via .gitkeep) so the layout survives clone.
+inputs/pending/*
+!inputs/pending/.gitkeep
+inputs/processed/*
+!inputs/processed/.gitkeep
+output/*
+!output/.gitkeep
+
+# Locally generated test fixtures (built by tests/run-tests.sh on demand).
+samples/*
+!samples/.gitkeep
+tests/fixtures/
+tests/output/
+
+# Temp / build leftovers -----------------------------------------------------
+*.log
+*.tmp
+*.part
+.coverage
+htmlcov/
+build/
+dist/
